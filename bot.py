@@ -667,9 +667,16 @@ ZOOM_ALL = (
 
 
 def _normalize_group(name: str) -> str:
-    """"А-22", "А - 22", "A-22" и т.п. должны считаться одной и той же группой
-    (в т.ч. Латинская A и Кириллическая А, они визуально неотличимы)."""
-    return name.replace(" ", "").replace("–", "-").upper().replace("A", "А")
+    """Нормализует похожие варианты записи номера группы к одному виду."""
+    text = (name or "").strip().casefold()
+    # Кириллические и латинские буквы, которые часто визуально смешивают.
+    text = text.translate(str.maketrans({
+        "a": "а", "b": "в", "c": "с", "e": "е", "h": "н",
+        "k": "к", "m": "м", "o": "о", "p": "р", "t": "т",
+        "x": "х", "y": "у",
+    }))
+    # Убираем пробелы, дефисы и тире: "А - 22", "A–22", "А‑22" -> "а22".
+    return re.sub(r"[\s\-‐‑‒–—―−]+", "", text)
 
 
 def _find_announcement_date(rows: list[list[str]]):
@@ -687,23 +694,53 @@ def _find_announcement_date(rows: list[list[str]]):
 
 
 def _extract_group_rows(rows: list[list[str]], group_name: str) -> list[dict]:
-    """Достаёт строки замен для группы, поддерживая "склеенные" ячейки —
-    название группы указано только в первой строке блока, дальше пусто.
+    """Находит столбцы по заголовкам и извлекает строки группы.
 
-    В реальном CSV-экспорте этой таблицы есть невидимая в браузере пустая
-    колонка A — поэтому данные на самом деле начинаются с колонки B (индекс 1),
-    а не A (индекс 0): группа=1, № пары=2, предмет=3, препод=5."""
+    Поддерживает объединённые ячейки (группа указана только в первой строке
+    блока), а также CSV с пустым или без пустого первого столбца."""
     result = []
+    group_col = pair_col = subject_col = teacher_col = None
+    header_row = None
+
+    def header_key(value: str) -> str:
+        return re.sub(r"[^а-яa-zё]", "", (value or "").casefold())
+
+    group_headers = {"група", "группа"}
+    pair_headers = {"пара", "номерпары", "пары"}
+    subject_headers = {"освітнійкомпонент", "образовательныйкомпонент", "предмет"}
+    teacher_headers = {"викладач", "преподаватель"}
+
+    for row_index, row in enumerate(rows):
+        keys = [header_key(cell) for cell in row]
+        found_group = next((i for i, key in enumerate(keys) if key in group_headers), None)
+        found_pair = next((i for i, key in enumerate(keys) if key in pair_headers), None)
+        found_subject = next((i for i, key in enumerate(keys) if key in subject_headers), None)
+        if found_group is not None and found_pair is not None and found_subject is not None:
+            group_col, pair_col, subject_col = found_group, found_pair, found_subject
+            teacher_col = next((i for i, key in enumerate(keys) if key in teacher_headers), None)
+            header_row = row_index
+            break
+
+    if header_row is None:
+        # Резерв для старого/изменённого экспорта без строки заголовков.
+        # Определяем сдвиг по наличию пустого первого столбца.
+        has_blank_leading_column = bool(rows and rows[0] and not rows[0][0].strip())
+        offset = 1 if has_blank_leading_column else 0
+        group_col, pair_col, subject_col, teacher_col = offset, offset + 1, offset + 2, offset + 4
+        header_row = -1
+
     current_group = None
     target = _normalize_group(group_name)
 
-    for row in rows:
+    for row in rows[header_row + 1:]:
         cells = [c.strip() for c in row]
-        if not any(cells) or len(cells) < 4:
+        if not any(cells) or len(cells) <= max(group_col, pair_col, subject_col):
             continue
 
-        group_cell, pair_cell, subject_cell = cells[1], cells[2], cells[3]
-        teacher_cell = cells[5] if len(cells) > 5 else ""
+        group_cell = cells[group_col]
+        pair_cell = cells[pair_col]
+        subject_cell = cells[subject_col]
+        teacher_cell = cells[teacher_col] if teacher_col is not None and len(cells) > teacher_col else ""
 
         if group_cell:
             current_group = group_cell
