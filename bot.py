@@ -744,25 +744,39 @@ def _fetch_replacements_sync():
     return announced_date, _extract_group_rows(rows, GROUP_NAME), rows
 
 
-async def fetch_replacements():
-    """Скачивает таблицу замен и, если объявление на сегодня или завтра,
-    кладёт разобранные замены в REPLACEMENTS."""
+# Состояние проверки замен: когда последний раз УДАЧНО сходили в таблицу, какая
+# дата объявления там сейчас и когда была последняя попытка (даже неудачная).
+REPL_STATUS: dict = {"last_ok": None, "last_attempt": None, "announced": None}
+_REPL_LOCK = asyncio.Lock()   # чтобы две одновременные проверки не дублировали запрос
+
+
+async def _fetch_replacements_locked() -> bool:
+    """Одна проверка таблицы замен. True — если в таблицу удалось сходить (даже
+    если для группы замен нет), False — при сбое. Вызывать только под _REPL_LOCK."""
+    now = datetime.now(KYIV)
+    REPL_STATUS["last_attempt"] = now
     try:
         announced_date, group_rows, raw_rows = await asyncio.to_thread(_fetch_replacements_sync)
     except Exception:
         logging.exception("Ошибка при загрузке таблицы замен")
-        return
+        return False
+
+    REPL_STATUS["last_ok"] = now
+    REPL_STATUS["announced"] = announced_date
 
     if not announced_date:
         logging.info("Проверка замен: дата объявления не найдена (или замен пока нет).")
-        return
+        return True
 
     date_str = announced_date.strftime("%d.%m.%Y")
 
     if not group_rows:
+        # Для группы замен нет — значит, и прежние данные на эту дату неактуальны
+        # (колледж убрал строки или переписал объявление).
+        REPLACEMENTS.pop(date_str, None)
         logging.info("Проверка замен на %s: для %s замен нет.", date_str, GROUP_NAME)
         logging.info("Диагностика — первые строки таблицы как есть: %s", raw_rows[:6])
-        return
+        return True
 
     day_map: dict[int, tuple] = {}
     for row in group_rows:
@@ -782,6 +796,30 @@ async def fetch_replacements():
 
     REPLACEMENTS[date_str] = day_map
     logging.info("Замены на %s обновлены для %s: %s", date_str, GROUP_NAME, day_map)
+    return True
+
+
+async def fetch_replacements() -> bool:
+    """Принудительная проверка (кнопка «Замены», расписание, старт бота)."""
+    async with _REPL_LOCK:
+        return await _fetch_replacements_locked()
+
+
+async def ensure_fresh_replacements(max_age_seconds: int = 300):
+    """Перед показом расписания: если данные замен старше max_age_seconds —
+    сначала сходить в таблицу. Не чаще раза в минуту и не дольше 8 секунд,
+    чтобы сбой таблицы не тормозил бота (тогда покажем то, что уже известно)."""
+    async with _REPL_LOCK:
+        now = datetime.now(KYIV)
+        last_ok, last_attempt = REPL_STATUS["last_ok"], REPL_STATUS["last_attempt"]
+        if last_ok and (now - last_ok).total_seconds() < max_age_seconds:
+            return
+        if last_attempt and (now - last_attempt).total_seconds() < 60:
+            return
+        try:
+            await asyncio.wait_for(_fetch_replacements_locked(), timeout=8)
+        except asyncio.TimeoutError:
+            logging.warning("Таблица замен не ответила за 8 секунд — показываю то, что уже известно")
 
 
 def resolve_day_lessons(day_name, target_date):
@@ -806,6 +844,9 @@ def resolve_day_lessons(day_name, target_date):
                 subject = lines[0].replace("Над рискою: ", "")
             else:
                 subject = lines[1].replace("Під рискою: ", "")
+            # В расписании на оба варианта лежит ОДНА ссылка (от первого предмета),
+            # поэтому ссылку берём по выбранному предмету, а не из кортежа.
+            link = find_zoom_for_subject(subject) or link
         resolved.append((index, time_slot, subject, link))
 
     def _start_minutes(item):
@@ -856,6 +897,7 @@ async def cmd_start(message: Message):
 async def day_schedule(message: Message):
     day_map_num = {"Понеділок": 0, "Вівторок": 1, "Середа": 2, "Четвер": 3, "П'ятниця": 4}
     day_name = message.text.replace("🟢 ", "")
+    await ensure_fresh_replacements()
     
     now = datetime.now(KYIV)
     current_weekday = now.weekday()
@@ -872,6 +914,7 @@ async def day_schedule(message: Message):
 
 @dp.message(F.text.in_(["📅 На сегодня", "📅 На завтра", "Расписание на сегодня", "Расписание на завтра"]))
 async def today_tomorrow_schedule(message: Message):
+    await ensure_fresh_replacements()
     days_map = {0: "Понеділок", 1: "Вівторок", 2: "Середа", 3: "Четвер", 4: "П'ятниця", 5: "Субота", 6: "Неділя"}
     now = datetime.now(KYIV)
     target_date = now
@@ -1086,24 +1129,47 @@ async def cmd_stats(message: Message):
 
 @dp.message(F.text.in_(["🔄 Замены", "Замены"]))
 async def replacements_info(message: Message):
-    await message.answer("🔄 Перевіряю офіційні заміни...")
-    await fetch_replacements()
+    await message.answer("🔄 Перевіряю офіційні заміни на сайті...")
+    ok = await fetch_replacements()
 
-    now = datetime.now(KYIV)
-    today_str = now.strftime("%d.%m.%Y")
-    tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%Y")
+    if not ok:
+        await message.answer(
+            "⚠️ Не вдалося відкрити таблицю замін. Це не означає, що замін немає — "
+            "спробуй ще раз за хвилину."
+        )
+        return
 
+    today = datetime.now(KYIV).date()
     parts = []
-    for label, date_str in (("на сьогодні", today_str), ("на завтра", tomorrow_str)):
-        day_reps = REPLACEMENTS.get(date_str)
-        if day_reps:
-            lines = "\n".join(f"  {pair} пара: {info[1]}" for pair, info in sorted(day_reps.items()))
-            parts.append(f"**Заміни {label} ({date_str}):**\n{lines}")
+    for date_str in sorted(REPLACEMENTS, key=lambda s: datetime.strptime(s, "%d.%m.%Y")):
+        d = datetime.strptime(date_str, "%d.%m.%Y").date()
+        day_reps = REPLACEMENTS[date_str]
+        if d < today or not day_reps:
+            continue
+        if d == today:
+            label = "на сьогодні"
+        elif d == today + timedelta(days=1):
+            label = "на завтра"
+        else:
+            label = f"на {DAY_NAMES.get(d.weekday(), '')}".strip()
+        lines = "\n".join(f"  {pair} пара: {info[1]}" for pair, info in sorted(day_reps.items()))
+        parts.append(f"**Заміни {label} ({date_str}):**\n{lines}")
+
+    # Показываем, что именно сейчас на сайте — чтобы было видно, на какую дату
+    # колледж выложил объявление и когда бот последний раз туда заходил.
+    checked = REPL_STATUS["last_ok"]
+    announced = REPL_STATUS["announced"]
+    footer = f"🕒 Перевірено о {checked.strftime('%H:%M')}."
+    if announced:
+        footer += f" На сайті зараз оголошення на {announced.strftime('%d.%m.%Y')} ({DAY_NAMES.get(announced.weekday(), '')})."
+    else:
+        footer += " На сайті зараз немає оголошення з датою."
 
     if parts:
-        await message.answer("\n\n".join(parts), parse_mode="Markdown")
+        text = "\n\n".join(parts) + "\n\n" + footer
     else:
-        await message.answer("Замін на сьогодні/завтра немає — діє звичайний розклад ✅")
+        text = f"Замін для {GROUP_NAME} на найближчі дні немає — діє звичайний розклад ✅\n\n" + footer
+    await message.answer(text, parse_mode="Markdown")
 
 REMINDER_STAGES = [
     (10, "⏰ Через 10 хвилин"),
@@ -1166,7 +1232,7 @@ async def main():
     logging.basicConfig(level=logging.INFO)
     
     scheduler = AsyncIOScheduler(timezone="Europe/Kyiv")
-    scheduler.add_job(fetch_replacements, 'cron', hour=17, minute=0)
+    scheduler.add_job(fetch_replacements, 'interval', minutes=15)
     scheduler.add_job(save_bin, 'interval', minutes=15)
     scheduler.add_job(check_reminders, 'interval', minutes=1)
     scheduler.add_job(check_new_grades, 'interval', minutes=30)
