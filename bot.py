@@ -84,9 +84,6 @@ dp = Dispatcher()
 # REPLACEMENTS[date_str][pair_number] = (_, subject, zoom_link)
 # date_str в формате "%d.%m.%Y", как в send_schedule_for_day
 REPLACEMENTS: dict[str, dict[int, tuple]] = {}
-# REPLACEMENT_NOTES[date_str][pair_number] = предупреждение, если в таблице замен для
-# этой пары несколько РАЗНЫХ записей (колледж иногда пишет и «ВІЛЬНА», и предмет).
-REPLACEMENT_NOTES: dict[str, dict[int, str]] = {}
 
 keyboard = ReplyKeyboardMarkup(
     keyboard=[
@@ -186,8 +183,15 @@ def is_free_lesson(subject: str | None) -> bool:
 ROOT_ALIASES = {
     "фізичн": "фізр",        # «Фізична культура» / «Фізичне виховання» = «Фізра»
     "іноземн": "англійськ",  # «Іноземна мова» = «Англійська мова»
-    "біолог": "ботаніка",    # «Біологія» (Сеніна) = «Ботаніка» (Сеніна) — та сама викладачка
+    "біолог": "ботаніка",    # «Біологія» в таблиці замен = «Ботаніка» в расписании
 }
+
+
+def canonical_subject_name(subject: str) -> str:
+    """Показывает известные варианты названия предмета под именем из расписания."""
+    if "біолог" in _norm(subject):
+        return "Ботаніка"
+    return subject
 
 
 def subject_root(subject: str | None) -> str | None:
@@ -274,30 +278,10 @@ def _fetch_classroom_sync() -> list[dict]:
         cw_resp = service.courses().courseWork().list(
             courseId=course_id, orderBy="dueDate desc", pageSize=15
         ).execute(num_retries=3)
-
-        # Статус сдачи ЭТОГО аккаунта (нужен, чтобы старосте не показывать уже
-        # выполненное). Если не получилось — состояние неизвестно, и такие задания
-        # просто не прячутся (показать лишнее безопаснее, чем спрятать нужное).
-        states, state_checked = {}, True
-        try:
-            subs = _paged(
-                lambda t: service.courses().courseWork().studentSubmissions().list(
-                    courseId=course_id, courseWorkId="-", userId="me", pageSize=100, pageToken=t
-                ),
-                "studentSubmissions",
-            )
-            states = {s.get("courseWorkId"): s.get("state") for s in subs}
-        except Exception as e:
-            state_checked = False
-            logging.warning("Classroom: статус сдачи курса %s не получен: %s", course_name, e)
-
         for cw in cw_resp.get("courseWork", []):
             due = cw.get("dueDate")
             due_str = f"{due['day']:02d}.{due['month']:02d}.{due['year']}" if due else None
             items.append({
-                "id": cw.get("id"),
-                "state": states.get(cw.get("id")),
-                "state_checked": state_checked,
                 "course": course_name,
                 "title": cw.get("title", ""),
                 "description": (cw.get("description") or "").strip(),
@@ -691,9 +675,16 @@ ZOOM_ALL = (
 
 
 def _normalize_group(name: str) -> str:
-    """"А-22", "А - 22", "A-22" и т.п. должны считаться одной и той же группой
-    (в т.ч. Латинская A и Кириллическая А, они визуально неотличимы)."""
-    return name.replace(" ", "").replace("–", "-").upper().replace("A", "А")
+    """Нормализует похожие варианты записи номера группы к одному виду."""
+    text = (name or "").strip().casefold()
+    # Кириллические и латинские буквы, которые часто визуально смешивают.
+    text = text.translate(str.maketrans({
+        "a": "а", "b": "в", "c": "с", "e": "е", "h": "н",
+        "k": "к", "m": "м", "o": "о", "p": "р", "t": "т",
+        "x": "х", "y": "у",
+    }))
+    # Убираем пробелы, дефисы и тире: "А - 22", "A–22", "А‑22" -> "а22".
+    return re.sub(r"[\s\-‐‑‒–—―−]+", "", text)
 
 
 def _find_announcement_date(rows: list[list[str]]):
@@ -711,23 +702,53 @@ def _find_announcement_date(rows: list[list[str]]):
 
 
 def _extract_group_rows(rows: list[list[str]], group_name: str) -> list[dict]:
-    """Достаёт строки замен для группы, поддерживая "склеенные" ячейки —
-    название группы указано только в первой строке блока, дальше пусто.
+    """Находит столбцы по заголовкам и извлекает строки группы.
 
-    В реальном CSV-экспорте этой таблицы есть невидимая в браузере пустая
-    колонка A — поэтому данные на самом деле начинаются с колонки B (индекс 1),
-    а не A (индекс 0): группа=1, № пары=2, предмет=3, препод=5."""
+    Поддерживает объединённые ячейки (группа указана только в первой строке
+    блока), а также CSV с пустым или без пустого первого столбца."""
     result = []
+    group_col = pair_col = subject_col = teacher_col = None
+    header_row = None
+
+    def header_key(value: str) -> str:
+        return re.sub(r"[^а-яa-zё]", "", (value or "").casefold())
+
+    group_headers = {"група", "группа"}
+    pair_headers = {"пара", "номерпары", "пары"}
+    subject_headers = {"освітнійкомпонент", "образовательныйкомпонент", "предмет"}
+    teacher_headers = {"викладач", "преподаватель"}
+
+    for row_index, row in enumerate(rows):
+        keys = [header_key(cell) for cell in row]
+        found_group = next((i for i, key in enumerate(keys) if key in group_headers), None)
+        found_pair = next((i for i, key in enumerate(keys) if key in pair_headers), None)
+        found_subject = next((i for i, key in enumerate(keys) if key in subject_headers), None)
+        if found_group is not None and found_pair is not None and found_subject is not None:
+            group_col, pair_col, subject_col = found_group, found_pair, found_subject
+            teacher_col = next((i for i, key in enumerate(keys) if key in teacher_headers), None)
+            header_row = row_index
+            break
+
+    if header_row is None:
+        # Резерв для старого/изменённого экспорта без строки заголовков.
+        # Определяем сдвиг по наличию пустого первого столбца.
+        has_blank_leading_column = bool(rows and rows[0] and not rows[0][0].strip())
+        offset = 1 if has_blank_leading_column else 0
+        group_col, pair_col, subject_col, teacher_col = offset, offset + 1, offset + 2, offset + 4
+        header_row = -1
+
     current_group = None
     target = _normalize_group(group_name)
 
-    for row in rows:
+    for row in rows[header_row + 1:]:
         cells = [c.strip() for c in row]
-        if not any(cells) or len(cells) < 4:
+        if not any(cells) or len(cells) <= max(group_col, pair_col, subject_col):
             continue
 
-        group_cell, pair_cell, subject_cell = cells[1], cells[2], cells[3]
-        teacher_cell = cells[5] if len(cells) > 5 else ""
+        group_cell = cells[group_col]
+        pair_cell = cells[pair_col]
+        subject_cell = cells[subject_col]
+        teacher_cell = cells[teacher_col] if teacher_col is not None and len(cells) > teacher_col else ""
 
         if group_cell:
             current_group = group_cell
@@ -798,48 +819,28 @@ async def _fetch_replacements_locked() -> bool:
         # Для группы замен нет — значит, и прежние данные на эту дату неактуальны
         # (колледж убрал строки или переписал объявление).
         REPLACEMENTS.pop(date_str, None)
-        REPLACEMENT_NOTES.pop(date_str, None)
         logging.info("Проверка замен на %s: для %s замен нет.", date_str, GROUP_NAME)
         logging.info("Диагностика — первые строки таблицы как есть: %s", raw_rows[:6])
         return True
 
-    # Собираем ВСЕ записи по каждой паре. Колледж иногда пишет для группы две строки
-    # на одну пару (напр. «ВІЛЬНА» и «Біологія»), и молча выбирать одну нельзя.
-    entries: dict[int, list[tuple]] = {}
+    day_map: dict[int, tuple] = {}
     for row in group_rows:
         subject = row["subject"] or "Вільно"
         teacher = row["teacher"]
         if is_free_lesson(subject):
             full_subject, link = "Вільно", None   # единый вид, как в основном расписании
         else:
-            full_subject = f"{subject} — {teacher}" if teacher else subject
+            display_subject = canonical_subject_name(subject)
+            full_subject = f"{display_subject} — {teacher}" if teacher else display_subject
             link = find_zoom_for_subject(subject)
 
         # "3,4" -> применяем и к 3-й, и к 4-й паре
         for part in row["pair"].split(","):
             part = part.strip()
             if part.isdigit():
-                lst = entries.setdefault(int(part), [])
-                if (full_subject, link) not in lst:      # точные повторы не считаем
-                    lst.append((full_subject, link))
-
-    day_map: dict[int, tuple] = {}
-    notes: dict[int, str] = {}
-    for pair, lst in entries.items():
-        if len(lst) == 1:
-            chosen = lst[0]
-        else:
-            # Безопаснее считать, что пара ЕСТЬ: ложное «вільно» может стоить пропущенной
-            # пары, а лишнее «пара есть» — просто повод уточнить.
-            real = [e for e in lst if e[0] != "Вільно"]
-            chosen = real[-1] if real else lst[-1]
-            notes[pair] = ("У таблиці замін для цієї пари кілька різних записів: "
-                           + " / ".join(e[0] for e in lst) + " — уточни у коледжу")
-            logging.warning("Замены на %s: пара %s — противоречивые записи: %s", date_str, pair, lst)
-        day_map[pair] = (None, chosen[0], chosen[1])
+                day_map[int(part)] = (None, full_subject, link)
 
     REPLACEMENTS[date_str] = day_map
-    REPLACEMENT_NOTES[date_str] = notes
     logging.info("Замены на %s обновлены для %s: %s", date_str, GROUP_NAME, day_map)
     return True
 
@@ -924,9 +925,6 @@ def send_schedule_for_day(day_name, target_date):
         hw_text = find_homework_for(date_str_formatted, subject)
         if hw_text:
             response += f"   📚 ДЗ: {hw_text}\n"
-        conflict = REPLACEMENT_NOTES.get(date_str_formatted, {}).get(index)
-        if conflict:
-            response += f"   ⚠️ {conflict}\n"
         response += "\n"
 
     if day_replacements:
@@ -1112,34 +1110,6 @@ async def classroom_grades(callback: CallbackQuery):
     await _send_plain(callback.message, "\n".join(lines).strip())
 
 
-DONE_STATES = {"TURNED_IN", "RETURNED"}   # сдано / вернул преподаватель
-
-
-def _is_done(item: dict) -> bool:
-    return item.get("state") in DONE_STATES
-
-
-def _classroom_view(action: str, items: list[dict]):
-    """Что показывать под нажатую кнопку: (все подходящие задания, лимит показа,
-    текст «пусто»). Лимит применяется уже ПОСЛЕ скрытия выполненного."""
-    buckets = _group_classroom_actual(items)
-    if action == "cls_today":
-        return _filter_classroom_today(items), 20, "На сьогодні здавати нічого 🎉"
-    if action == "cls_soon":
-        return buckets["soon"], 10, "На найближчі 3 дні завдань немає 🎉"
-    if action == "cls_week":
-        group = buckets["soon"] + buckets["week"]
-        group.sort(key=lambda it: it["due_date_obj"])
-        return group, 15, "На найближчий тиждень завдань немає 🎉"
-    if action == "cls_all":
-        group = buckets["soon"] + buckets["week"] + buckets["month"] + buckets["later"]
-        group.sort(key=lambda it: it["due_date_obj"])
-        return group + buckets["nodate"], 25, "Актуальних завдань немає 🎉"
-    if action == "cls_overdue":
-        return _filter_classroom_overdue(items), 15, "Прострочених завдань немає 🎉"
-    return None
-
-
 @dp.callback_query(F.data.startswith("cls_"))
 async def classroom_callback(callback: CallbackQuery):
     await callback.answer()
@@ -1153,35 +1123,33 @@ async def classroom_callback(callback: CallbackQuery):
     if items is None:
         await callback.message.answer(CLASSROOM_ERROR_TEXT)
         return
+    buckets = _group_classroom_actual(items)
+    action = callback.data
 
-    view = _classroom_view(callback.data, items)
-    if view is None:
+    if action == "cls_today":
+        group = _filter_classroom_today(items)
+        empty_text = "На сьогодні здавати нічого 🎉"
+    elif action == "cls_soon":
+        group, empty_text = buckets["soon"][:10], "На найближчі 3 дні завдань немає 🎉"
+    elif action == "cls_week":
+        group = (buckets["soon"] + buckets["week"])[:15]
+        group.sort(key=lambda it: it["due_date_obj"])
+        empty_text = "На найближчий тиждень завдань немає 🎉"
+    elif action == "cls_all":
+        group = buckets["soon"] + buckets["week"] + buckets["month"] + buckets["later"]
+        group.sort(key=lambda it: it["due_date_obj"])
+        group = (group + buckets["nodate"])[:25]
+        empty_text = "Актуальних завдань немає 🎉"
+    elif action == "cls_overdue":
+        group, empty_text = _filter_classroom_overdue(items)[:15], "Прострочених завдань немає 🎉"
+    else:
         return
-    group_all, limit, empty_text = view
 
-    # Бот ходит в Classroom от аккаунта старосты, поэтому знает, что сдал именно
-    # он. Админу выполненное прячем; остальным показываем всё (про их сдачи
-    # бот ничего не знает).
-    notes = []
-    if callback.from_user.id in ADMIN_IDS:
-        pending = [it for it in group_all if not _is_done(it)]
-        hidden = len(group_all) - len(pending)
-        group_all = pending
-        if hidden:
-            notes.append(f"✅ Приховано виконаних: {hidden}")
-        unknown = sum(1 for it in group_all[:limit] if not it.get("state_checked", True))
-        if unknown:
-            notes.append(f"⚠️ Не вдалося перевірити, чи виконані ці завдання: {unknown}")
-
-    group = group_all[:limit]
     if not group:
-        await callback.message.answer("\n".join([empty_text] + notes))
+        await callback.message.answer(empty_text)
         return
 
-    text = "\n\n".join(_format_classroom_item(it) for it in group)
-    if notes:
-        text += "\n\n" + "\n".join(notes)
-    await _send_long_text(callback.message, text)
+    await _send_long_text(callback.message, "\n\n".join(_format_classroom_item(it) for it in group))
 
 @dp.message(Command("stats"))
 async def cmd_stats(message: Message):
@@ -1230,13 +1198,7 @@ async def replacements_info(message: Message):
             label = "на завтра"
         else:
             label = f"на {DAY_NAMES.get(d.weekday(), '')}".strip()
-        day_notes = REPLACEMENT_NOTES.get(date_str, {})
-        rows = []
-        for pair, info in sorted(day_reps.items()):
-            rows.append(f"  {pair} пара: {info[1]}")
-            if pair in day_notes:
-                rows.append(f"  ⚠️ {day_notes[pair]}")
-        lines = "\n".join(rows)
+        lines = "\n".join(f"  {pair} пара: {info[1]}" for pair, info in sorted(day_reps.items()))
         parts.append(f"**Заміни {label} ({date_str}):**\n{lines}")
 
     # Показываем, что именно сейчас на сайте — чтобы было видно, на какую дату
@@ -1292,9 +1254,6 @@ async def check_reminders():
             text = f"{head}\n{icon} {subject}"
             if link:
                 text += f"\n🔗 {link}"
-            conflict = REPLACEMENT_NOTES.get(target.strftime("%d.%m.%Y"), {}).get(index)
-            if conflict:
-                text += f"\n⚠️ {conflict}"
 
             for uid in list(SUBSCRIBERS):
                 try:
