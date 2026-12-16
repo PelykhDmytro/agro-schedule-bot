@@ -183,7 +183,15 @@ def is_free_lesson(subject: str | None) -> bool:
 ROOT_ALIASES = {
     "фізичн": "фізр",        # «Фізична культура» / «Фізичне виховання» = «Фізра»
     "іноземн": "англійськ",  # «Іноземна мова» = «Англійська мова»
+    "біолог": "ботаніка",    # «Біологія» в таблиці замен = «Ботаніка» в расписании
 }
+
+
+def canonical_subject_name(subject: str) -> str:
+    """Показывает известные варианты названия предмета под именем из расписания."""
+    if "біолог" in _norm(subject):
+        return "Ботаніка"
+    return subject
 
 
 def subject_root(subject: str | None) -> str | None:
@@ -822,7 +830,8 @@ async def _fetch_replacements_locked() -> bool:
         if is_free_lesson(subject):
             full_subject, link = "Вільно", None   # единый вид, как в основном расписании
         else:
-            full_subject = f"{subject} — {teacher}" if teacher else subject
+            display_subject = canonical_subject_name(subject)
+            full_subject = f"{display_subject} — {teacher}" if teacher else display_subject
             link = find_zoom_for_subject(subject)
 
         # "3,4" -> применяем и к 3-й, и к 4-й паре
