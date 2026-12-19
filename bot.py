@@ -278,6 +278,24 @@ def _fetch_classroom_sync() -> list[dict]:
         cw_resp = service.courses().courseWork().list(
             courseId=course_id, orderBy="dueDate desc", pageSize=15
         ).execute(num_retries=3)
+
+        # Какие задания уже сданы аккаунтом старосты (userId="me").
+        # Если запрос не удался — считаем всё несданным, чтобы ничего не потерять.
+        done_ids: set[str] = set()
+        try:
+            subs = _paged(
+                lambda t: service.courses().courseWork().studentSubmissions().list(
+                    courseId=course_id, courseWorkId="-", userId="me", pageSize=100, pageToken=t
+                ),
+                "studentSubmissions",
+            )
+            done_ids = {
+                s["courseWorkId"] for s in subs
+                if s.get("state") in ("TURNED_IN", "RETURNED")
+            }
+        except Exception as e:
+            logging.warning("Classroom: статуси здачі курсу %s не отримано: %s", course_name, e)
+
         for cw in cw_resp.get("courseWork", []):
             due = cw.get("dueDate")
             due_str = f"{due['day']:02d}.{due['month']:02d}.{due['year']}" if due else None
@@ -290,6 +308,7 @@ def _fetch_classroom_sync() -> list[dict]:
                 "update_time": cw.get("updateTime"),
                 "link": cw.get("alternateLink"),
                 "type": "завдання",
+                "done": cw.get("id") in done_ids,
             })
 
     logging.info("Classroom: курсів %d, завдань %d", len(courses), len(items))
@@ -1123,6 +1142,10 @@ async def classroom_callback(callback: CallbackQuery):
     if items is None:
         await callback.message.answer(CLASSROOM_ERROR_TEXT)
         return
+    # Для старосты скрываем уже сданные задания (токен Classroom — его аккаунта,
+    # так что статус "сдано" относится именно к нему). Остальным показываем всё.
+    if callback.from_user.id in ADMIN_IDS:
+        items = [it for it in items if not it.get("done")]
     buckets = _group_classroom_actual(items)
     action = callback.data
 
