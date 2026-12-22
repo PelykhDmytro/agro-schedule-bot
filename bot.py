@@ -887,6 +887,20 @@ async def ensure_fresh_replacements(max_age_seconds: int = 300):
             logging.warning("Таблица замен не ответила за 8 секунд — показываю то, что уже известно")
 
 
+# Разовые изменения времени пар на конкретную дату (формат "%d.%m.%Y").
+# TIME_OVERRIDES[date_str][номер пары] = новая строка времени.
+# Дата прошла — запись можно спокойно удалить, на другие дни она не влияет.
+TIME_OVERRIDES: dict[str, dict[int, str]] = {
+    # 23.12.2026 — навчання без великої перерви
+    "23.12.2026": {
+        1: "1 пара (8:30-9:50)",
+        2: "2 пара (10:00-11:20)",
+        3: "3 пара (11:30-12:50)",
+        4: "4 пара (13:00-14:20)",
+    },
+}
+
+
 def resolve_day_lessons(day_name, target_date):
     """Возвращает список (индекс пары, время, предмет, ссылка) для конкретного
     дня и даты, уже с учётом замен и чередования недель над/під рискою.
@@ -899,8 +913,11 @@ def resolve_day_lessons(day_name, target_date):
     date_str = target_date.strftime("%d.%m.%Y")
     day_replacements = REPLACEMENTS.get(date_str, {})
 
+    day_time_overrides = TIME_OVERRIDES.get(date_str, {})
+
     resolved = []
     for index, (time_slot, subject, link) in enumerate(lessons, start=1):
+        time_slot = day_time_overrides.get(index, time_slot)
         if index in day_replacements:
             _, subject, link = day_replacements[index]
         elif "Над рискою:" in subject and "Під рискою:" in subject:
