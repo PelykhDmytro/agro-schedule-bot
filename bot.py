@@ -901,6 +901,17 @@ TIME_OVERRIDES: dict[str, dict[int, str]] = {
 }
 
 
+# Разовая подмена Zoom-ссылки на конкретную дату и пару.
+# LINK_OVERRIDES[date_str][номер пары] = новая ссылка.
+LINK_OVERRIDES: dict[str, dict[int, str]] = {
+    # 25.12.2026 — англійська (практиканти), 2 пара.
+    # Ідентифікатор конференції: 907 823 1721, код доступу: 5erCZt
+    "25.12.2026": {
+        2: "https://us05web.zoom.us/j/9078231721?pwd=STRndVlsUEpiQlFiVkpSSUtrMVYrQT09",
+    },
+}
+
+
 def resolve_day_lessons(day_name, target_date):
     """Возвращает список (индекс пары, время, предмет, ссылка) для конкретного
     дня и даты, уже с учётом замен и чередования недель над/під рискою.
@@ -914,6 +925,7 @@ def resolve_day_lessons(day_name, target_date):
     day_replacements = REPLACEMENTS.get(date_str, {})
 
     day_time_overrides = TIME_OVERRIDES.get(date_str, {})
+    day_link_overrides = LINK_OVERRIDES.get(date_str, {})
 
     resolved = []
     for index, (time_slot, subject, link) in enumerate(lessons, start=1):
@@ -929,6 +941,7 @@ def resolve_day_lessons(day_name, target_date):
             # В расписании на оба варианта лежит ОДНА ссылка (от первого предмета),
             # поэтому ссылку берём по выбранному предмету, а не из кортежа.
             link = find_zoom_for_subject(subject) or link
+        link = day_link_overrides.get(index, link)
         resolved.append((index, time_slot, subject, link))
 
     def _start_minutes(item):
